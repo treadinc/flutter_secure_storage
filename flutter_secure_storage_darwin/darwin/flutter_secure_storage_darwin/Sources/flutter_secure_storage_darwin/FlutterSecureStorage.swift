@@ -551,26 +551,53 @@ class FlutterSecureStorage {
         }
     }
 
+    /// Updates the item in place, and adds it only when the keychain reports it absent.
+    ///
+    /// The stored value is never deleted to be rewritten, and a keychain error is
+    /// never read as "the item is absent": a write that fails leaves the previous
+    /// value in place. An existence probe before the write cannot give that
+    /// guarantee, because a probe that fails for a transient reason looks the same
+    /// as a missing item and leads to `SecItemAdd` on an item that exists
+    /// (`errSecDuplicateItem`).
+    private func upsert(query: [CFString: Any], valueData: Any) -> FlutterSecureStorageResponse {
+        // Result and match-limit keys belong to a search. With no matching item,
+        // `SecItemUpdate` rejects them as `errSecParam` instead of reporting
+        // `errSecItemNotFound`, which would hide the "absent" case from this method.
+        var updateQuery = query
+        for searchOnlyKey in [kSecReturnData, kSecReturnPersistentRef, kSecMatchLimit] {
+            updateQuery.removeValue(forKey: searchOnlyKey)
+        }
+
+        let updateStatus = SecItemUpdate(updateQuery as CFDictionary, [kSecValueData: valueData] as CFDictionary)
+        if updateStatus != errSecItemNotFound {
+            return FlutterSecureStorageResponse(status: updateStatus, value: nil)
+        }
+
+        var addQuery = query
+        addQuery[kSecValueData] = valueData
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus != errSecDuplicateItem {
+            return FlutterSecureStorageResponse(status: addStatus, value: nil)
+        }
+
+        // The item exists but the update query did not match it. Accessibility is
+        // not part of a generic password's identity, so an item stored under
+        // another accessibility level collides on add while staying invisible to
+        // a query that names the requested level. Match on identity alone and
+        // move the item to the requested level along with the new value.
+        var identityQuery = updateQuery
+        var attributesToUpdate: [CFString: Any] = [kSecValueData: valueData]
+        if let accessibility = identityQuery.removeValue(forKey: kSecAttrAccessible) {
+            attributesToUpdate[kSecAttrAccessible] = accessibility
+        }
+        let retryStatus = SecItemUpdate(identityQuery as CFDictionary, attributesToUpdate as CFDictionary)
+        return FlutterSecureStorageResponse(status: retryStatus, value: nil)
+    }
+
     /// Writes an item to the keychain. Updates if the key already exists.
     internal func write(params: KeychainQueryParameters, value: String) -> FlutterSecureStorageResponse {
         if !(params.useSecureEnclave ?? false) {
-            let keyExists = (containsKey(params: params).getOrElse(false))
-            var query = baseQuery(from: params)
-
-            if keyExists {
-                let update: [CFString: Any] = [kSecValueData: value.data(using: .utf8) as Any]
-                let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-
-                if status == errSecSuccess {
-                    return FlutterSecureStorageResponse(status: status, value: nil)
-                } else {
-                    _ = delete(params: params)
-                }
-            }
-
-            query[kSecValueData] = value.data(using: .utf8)
-            let status = SecItemAdd(query as CFDictionary, nil)
-            return FlutterSecureStorageResponse(status: status, value: nil)
+            return upsert(query: baseQuery(from: params), valueData: value.data(using: .utf8) as Any)
         }
 
         // Secure Enclave-backed: encrypt with per-item AES key wrapped by enclave key
