@@ -573,7 +573,7 @@ class FlutterSecureStorage {
             return FlutterSecureStorageResponse(status: updateStatus, value: nil)
         }
 
-        var addQuery = query
+        var addQuery = updateQuery
         addQuery[kSecValueData] = valueData
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus != errSecDuplicateItem {
